@@ -7,7 +7,8 @@ Includes:
 """
 
 import math
-from typing import List, Dict, Any, Tuple
+import os
+from typing import List, Dict, Any, Tuple, Optional
 import numpy as np
 import torch
 import torch.nn as nn
@@ -204,7 +205,8 @@ class SequenceAttentionRiskModel(nn.Module):
         n_head: int = 4,
         n_layer: int = 2,
         block_size: int = 72, # 72 hours (3-day lookback)
-        dropout: float = 0.1
+        dropout: float = 0.1,
+        weights_path: Optional[str] = "models/fine_tuned_attention_model.pt"
     ):
         super().__init__()
         self.block_size = block_size
@@ -218,6 +220,14 @@ class SequenceAttentionRiskModel(nn.Module):
         
         # Risk classification head (outputs logit for future disease risk)
         self.head = nn.Linear(n_embd, 1)
+
+        # Automatically load optimal fine-tuned weights if present
+        if weights_path and os.path.exists(weights_path):
+            try:
+                state_dict = torch.load(weights_path, map_location="cpu")
+                self.load_state_dict(state_dict)
+            except Exception:
+                pass
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """
