@@ -149,7 +149,7 @@ class MultiHeadAttention(nn.Module):
             torch.tril(torch.ones(block_size, block_size)).view(1, 1, block_size, block_size)
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, return_attn: bool = False):
         B, T, C = x.size()
         qkv = self.c_attn(x)
         q, k, v = qkv.chunk(3, dim=2)
@@ -163,11 +163,15 @@ class MultiHeadAttention(nn.Module):
         att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
         att = att.masked_fill(self.bias[:, :, :T, :T] == 0, float("-inf"))
         att = torch.softmax(att, dim=-1)
+        att_weights = att
         att = self.attn_dropout(att)
         
         y = att @ v
         y = y.transpose(1, 2).contiguous().view(B, T, C)
-        return self.resid_dropout(self.c_proj(y))
+        out = self.resid_dropout(self.c_proj(y))
+        if return_attn:
+            return out, att_weights
+        return out
 
 
 class TransformerBlock(nn.Module):
@@ -185,7 +189,12 @@ class TransformerBlock(nn.Module):
             nn.Dropout(dropout)
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, return_attn: bool = False):
+        if return_attn:
+            attn_out, att_w = self.attn(self.ln_1(x), return_attn=True)
+            x = x + attn_out
+            x = x + self.mlp(self.ln_2(x))
+            return x, att_w
         x = x + self.attn(self.ln_1(x))
         x = x + self.mlp(self.ln_2(x))
         return x
@@ -229,10 +238,11 @@ class SequenceAttentionRiskModel(nn.Module):
             except Exception:
                 pass
 
-    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, x: torch.Tensor, return_attn: bool = False):
         """
         x: (Batch, Sequence_Length, Input_Dim)
         Returns: risk_logits (Batch, 1), sequence_embedding (Batch, n_embd)
+        Optional: if return_attn=True, returns (logits, emb, list_of_layer_attentions)
         """
         B, T, _ = x.size()
         assert T <= self.block_size, f"Sequence length {T} exceeds block_size {self.block_size}"
@@ -242,19 +252,24 @@ class SequenceAttentionRiskModel(nn.Module):
         pos_emb = self.pos_emb(positions)
         h = self.drop(tok_emb + pos_emb)
 
+        attentions = []
         for block in self.blocks:
-            h = block(h)
+            if return_attn:
+                h, att_w = block(h, return_attn=True)
+                attentions.append(att_w)
+            else:
+                h = block(h)
         h = self.ln_f(h)
 
         # Pool over sequence: use final time step embedding (at alert timestamp)
         final_emb = h[:, -1, :]
         logits = self.head(final_emb)
+        if return_attn:
+            return logits, final_emb, attentions
         return logits, final_emb
 
-    @torch.no_grad()
-    def predict_risk(self, sensor_readings: List[SensorReading]) -> Tuple[float, List[float]]:
-        self.eval()
-        # Truncate or slice to block_size
+    def _prepare_input_tensor(self, sensor_readings: List[SensorReading]) -> torch.Tensor:
+        """Standardizes environmental input sequence for the transformer."""
         readings_slice = sensor_readings[-self.block_size:]
         seq = []
         for r in readings_slice:
@@ -265,13 +280,86 @@ class SequenceAttentionRiskModel(nn.Module):
                 (r.soil_moisture_pct - 30.0) / 20.0,
                 (r.solar_radiation_w_m2 or 0.0) / 800.0
             ])
-        
-        # If fewer readings, pad at front
         if len(seq) < self.block_size:
             pad = [[0.0] * 5] * (self.block_size - len(seq))
             seq = pad + seq
+        return torch.tensor([seq], dtype=torch.float32)
 
-        inp = torch.tensor([seq], dtype=torch.float32)
+    @torch.no_grad()
+    def predict_risk(self, sensor_readings: List[SensorReading]) -> Tuple[float, List[float]]:
+        self.eval()
+        inp = self._prepare_input_tensor(sensor_readings)
         logits, emb = self.forward(inp)
         prob = torch.sigmoid(logits).item()
         return round(prob, 4), emb.squeeze(0).tolist()
+
+    @torch.no_grad()
+    def get_temporal_attention(self, sensor_readings: List[SensorReading]) -> Dict[str, Any]:
+        """
+        Explainable AI (XAI): Computes normalized temporal attention saliency over lookback steps.
+        Reveals which specific chronological hours the Transformer focused on to make its prediction.
+        """
+        self.eval()
+        inp = self._prepare_input_tensor(sensor_readings)
+        logits, emb, attentions = self.forward(inp, return_attn=True)
+        prob = torch.sigmoid(logits).item()
+
+        # Extract final block's attention matrix: (1, n_head, T, T)
+        final_attn = attentions[-1].squeeze(0)  # (n_head, T, T)
+        # Average across heads for the prediction step (final row: -1)
+        step_attention = final_attn[:, -1, :].mean(dim=0).cpu().numpy()  # (T,)
+        
+        # Normalize to sum to 1.0
+        if np.sum(step_attention) > 0:
+            step_attention = step_attention / np.sum(step_attention)
+
+        top_k_indices = np.argsort(step_attention)[-5:][::-1].tolist()
+        return {
+            "risk_score": round(prob, 4),
+            "temporal_weights": [round(float(w), 4) for w in step_attention],
+            "top_critical_hour_offsets": [int(idx - self.block_size) for idx in top_k_indices],
+            "peak_attention_hour_offset": int(top_k_indices[0] - self.block_size)
+        }
+
+    def predict_with_uncertainty(
+        self,
+        sensor_readings: List[SensorReading],
+        n_samples: int = 25,
+        confidence_level: float = 0.95
+    ) -> Dict[str, Any]:
+        """
+        Monte Carlo Dropout: Approximates Bayesian posterior risk distribution and epistemic uncertainty.
+        Enables the model to report its confidence interval (e.g. 0.84 ± 0.04) alongside risk.
+        """
+        self.train()  # Keep dropout active for stochastic sampling
+        inp = self._prepare_input_tensor(sensor_readings)
+
+        probs = []
+        with torch.no_grad():
+            for _ in range(n_samples):
+                logits, _ = self.forward(inp)
+                probs.append(torch.sigmoid(logits).item())
+        
+        self.eval()  # Restore deterministic evaluation mode
+
+        mean_p = float(np.mean(probs))
+        std_p = float(np.std(probs))
+        alpha = (1.0 - confidence_level) / 2.0
+        ci_lower = float(np.percentile(probs, alpha * 100))
+        ci_upper = float(np.percentile(probs, (1.0 - alpha) * 100))
+
+        confidence_rating = "high"
+        if std_p > 0.08:
+            confidence_rating = "low"
+        elif std_p > 0.04:
+            confidence_rating = "moderate"
+
+        return {
+            "mean_risk": round(mean_p, 4),
+            "std_deviation": round(std_p, 4),
+            "ci_lower": round(ci_lower, 4),
+            "ci_upper": round(ci_upper, 4),
+            "confidence_level": confidence_level,
+            "confidence_rating": confidence_rating,
+            "n_samples": n_samples
+        }
