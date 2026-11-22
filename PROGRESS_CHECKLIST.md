@@ -15,6 +15,7 @@
 | **Phase 4** | Multimodal Fusion & Farm-Specific Personalization / Calibration | ✅ Completed |
 | **Phase 5** | Grounded Grower Assistant (RAG + Scouting Guide Search + Tool Calls) | ✅ Completed |
 | **Phase 6** | End-to-End Orchestrator, Evaluation Suite & Dashboard | ✅ Completed |
+| **Phase 7** | Local LLM Integration (Ollama / Qwen 2.5 / Llama 3.2) | ⏳ Deferred (Ubuntu) |
 
 ---
 
@@ -98,3 +99,15 @@
   - Built `src/dashboard.py` (FastAPI + HTML5 + Chart.js).
   - Live inspection priority sidebar, 72h environmental telemetry charts, canopy camera inspector, grounded AI explanation card with citations, and scout feedback form with live model re-calibration.
   - Running live on **`http://127.0.0.1:8000`**.
+
+---
+
+### [ ] Phase 7 (Deferred / Next Up on Ubuntu): Local LLM Integration
+- [ ] **7.1 Local Runtime Setup on Ubuntu:**
+  - Install Ollama (`curl -fsSL https://ollama.com/install.sh | sh`).
+  - Pull recommended model: `qwen2.5:7b` (high precision multilingual) or `llama3.2:3b` (ultra-low latency).
+- [ ] **7.2 Backend Connector:**
+  - Connect `src/grower_assistant.py` to local Ollama OpenAI-compatible endpoint (`http://localhost:11434/v1`).
+  - Pass retrieved Small-to-Big agronomic parent documents into system context prompt for grounded natural language synthesis.
+- [ ] **7.3 Dashboard Conversational UI:**
+  - Add interactive streaming chatbox in the FastAPI dashboard for arbitrary grower Q&A.
