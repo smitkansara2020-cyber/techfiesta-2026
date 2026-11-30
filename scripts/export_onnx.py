@@ -31,7 +31,7 @@ def export_onnx(output_path: str = "models/edge_export/attention_model.onnx") ->
             "risk_logits": {0: "batch_size"},
             "sequence_embedding": {0: "batch_size"},
         },
-        opset_version=14,
+        opset_version=18,
     )
     print(f"Exported ONNX model to {output_path} ({os.path.getsize(output_path) / 1024.0:.1f} KB)")
     return True
