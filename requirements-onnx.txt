@@ -1,0 +1,4 @@
+# Optional ONNX export and runtime parity dependencies.
+# TorchScript (torch.jit.trace) remains the default zero-extra-dependency runtime.
+onnx>=1.15.0
+onnxruntime>=1.17.0

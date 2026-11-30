@@ -6,6 +6,7 @@ Includes:
 3. Karpathy-inspired PyTorch sequence attention model: Self-attention over numerical environmental observations.
 """
 
+import json
 import math
 import os
 from typing import List, Dict, Any, Tuple, Optional
@@ -15,6 +16,7 @@ import torch.nn as nn
 from sklearn.linear_model import LogisticRegression
 
 from src.schemas import SensorReading
+from src.sensor_guard import SensorSanityGuard
 
 
 class TomCastRuleBaseline:
@@ -238,6 +240,19 @@ class SequenceAttentionRiskModel(nn.Module):
             except Exception:
                 pass
 
+        # Sensor sanity defense layer & probability calibration state
+        self.sensor_guard = SensorSanityGuard()
+        self.last_guard_report: Dict[str, Any] = {}
+        self._last_readings_slice: List[SensorReading] = []
+        self.temperature: float = 1.0
+        calib_path = "models/calibration_params.json"
+        if os.path.exists(calib_path):
+            try:
+                with open(calib_path, "r", encoding="utf-8") as f:
+                    self.temperature = float(json.load(f).get("temperature", 1.0))
+            except Exception:
+                pass
+
     def forward(self, x: torch.Tensor, return_attn: bool = False):
         """
         x: (Batch, Sequence_Length, Input_Dim)
@@ -268,9 +283,28 @@ class SequenceAttentionRiskModel(nn.Module):
             return logits, final_emb, attentions
         return logits, final_emb
 
-    def _prepare_input_tensor(self, sensor_readings: List[SensorReading]) -> torch.Tensor:
-        """Standardizes environmental input sequence for the transformer."""
-        readings_slice = sensor_readings[-self.block_size:]
+    def _prepare_input_tensor(
+        self,
+        sensor_readings: List[SensorReading],
+        apply_guard: bool = True
+    ) -> torch.Tensor:
+        """Sanitizes (via SensorSanityGuard) and standardizes environmental input for the transformer."""
+        if apply_guard:
+            sanitized, report = self.sensor_guard.audit_and_sanitize(sensor_readings)
+            self.last_guard_report = report
+        else:
+            sanitized = sensor_readings
+            self.last_guard_report = {
+                "is_healthy": True,
+                "total_readings_audited": len(sensor_readings),
+                "anomalies_detected": 0,
+                "imputed_count": 0,
+                "imputed_steps": [],
+                "anomaly_log": []
+            }
+
+        readings_slice = sanitized[-self.block_size:]
+        self._last_readings_slice = readings_slice
         seq = []
         for r in readings_slice:
             seq.append([
@@ -297,7 +331,16 @@ class SequenceAttentionRiskModel(nn.Module):
     def get_temporal_attention(self, sensor_readings: List[SensorReading]) -> Dict[str, Any]:
         """
         Explainable AI (XAI): Computes normalized temporal attention saliency over lookback steps.
-        Reveals which specific chronological hours the Transformer focused on to make its prediction.
+
+        Aggregation:
+            Extracts the causal attention matrix from the final Transformer block (`attentions[-1]`,
+            shape `(n_head, T, T)`) and averages across all `n_head` heads for the final prediction
+            query step (`row = -1`).
+
+        Offset convention:
+            `offset = idx - block_size` where `idx in [0, block_size - 1]`.
+            Thus `peak_attention_hour_offset = -1` denotes the most recent hour (`idx = T - 1`,
+            i.e., the current alert timestamp), `-2` is 1 hour prior, and `-72` is 71 hours prior.
         """
         self.eval()
         inp = self._prepare_input_tensor(sensor_readings)
@@ -308,17 +351,35 @@ class SequenceAttentionRiskModel(nn.Module):
         final_attn = attentions[-1].squeeze(0)  # (n_head, T, T)
         # Average across heads for the prediction step (final row: -1)
         step_attention = final_attn[:, -1, :].mean(dim=0).cpu().numpy()  # (T,)
-        
+
         # Normalize to sum to 1.0
         if np.sum(step_attention) > 0:
             step_attention = step_attention / np.sum(step_attention)
 
+        # Map each index in [0, block_size-1] to its offset and ISO timestamp (None for left-padded steps)
+        pad_len = self.block_size - len(self._last_readings_slice)
+        timestamp_mapping = []
+        for idx in range(self.block_size):
+            offset = idx - self.block_size
+            ts = None
+            if idx >= pad_len:
+                ts = self._last_readings_slice[idx - pad_len].timestamp.isoformat()
+            timestamp_mapping.append({
+                "offset": offset,
+                "timestamp": ts,
+                "weight": round(float(step_attention[idx]), 4)
+            })
+
         top_k_indices = np.argsort(step_attention)[-5:][::-1].tolist()
+        peak_idx = int(top_k_indices[0])
         return {
             "risk_score": round(prob, 4),
             "temporal_weights": [round(float(w), 4) for w in step_attention],
             "top_critical_hour_offsets": [int(idx - self.block_size) for idx in top_k_indices],
-            "peak_attention_hour_offset": int(top_k_indices[0] - self.block_size)
+            "peak_attention_hour_offset": int(peak_idx - self.block_size),
+            "peak_timestamp": timestamp_mapping[peak_idx]["timestamp"],
+            "timestamp_mapping": timestamp_mapping,
+            "aggregation": "final_layer_mean_across_heads"
         }
 
     def predict_with_uncertainty(
@@ -357,9 +418,139 @@ class SequenceAttentionRiskModel(nn.Module):
         return {
             "mean_risk": round(mean_p, 4),
             "std_deviation": round(std_p, 4),
+            "std_dev": round(std_p, 4),
             "ci_lower": round(ci_lower, 4),
             "ci_upper": round(ci_upper, 4),
             "confidence_level": confidence_level,
             "confidence_rating": confidence_rating,
             "n_samples": n_samples
         }
+
+    def calibrate_logit(self, raw_logit: float) -> float:
+        """Applies temperature scaling sigmoid(logit / T) for calibrated probability."""
+        t = max(1e-4, float(self.temperature))
+        return float(torch.sigmoid(torch.tensor(raw_logit / t)).item())
+
+    def predict_full(
+        self,
+        sensor_readings: List[SensorReading],
+        n_mc_samples: int = 25,
+        run_mc: bool = False,
+        mc_alert_threshold: float = 0.50,
+    ) -> Dict[str, Any]:
+        """
+        Full inference contract returning raw/calibrated risk, optional MC-dropout uncertainty
+        (alert-trigger-only when run_mc=False), attention saliency, and SensorSanityGuard report.
+        """
+        self.eval()
+        inp = self._prepare_input_tensor(sensor_readings, apply_guard=True)
+        guard_report = dict(self.last_guard_report)
+        with torch.no_grad():
+            logits, _ = self.forward(inp)
+            raw_logit = float(logits.item())
+            raw_risk = float(torch.sigmoid(logits).item())
+        calibrated_risk = self.calibrate_logit(raw_logit)
+
+        # MC dropout is alert-trigger-only by default to keep normal edge latency low
+        if run_mc or calibrated_risk >= mc_alert_threshold:
+            mc = self.predict_with_uncertainty(sensor_readings, n_samples=n_mc_samples)
+        else:
+            mc = {
+                "mean_risk": round(calibrated_risk, 4),
+                "std_dev": 0.0,
+                "ci_lower": round(calibrated_risk, 4),
+                "ci_upper": round(calibrated_risk, 4),
+                "confidence_rating": "high",
+            }
+
+        saliency = self.get_temporal_attention(sensor_readings)
+        return {
+            "raw_risk": round(raw_risk, 4),
+            "calibrated_risk": round(calibrated_risk, 4),
+            "mean_risk": mc["mean_risk"],
+            "std_dev": mc["std_dev"],
+            "ci_lower": mc["ci_lower"],
+            "ci_upper": mc["ci_upper"],
+            "confidence_rating": mc["confidence_rating"],
+            "attention_saliency": {
+                "importance_array": saliency["temporal_weights"],
+                "peak_offset": saliency["peak_attention_hour_offset"],
+                "peak_timestamp": saliency["peak_timestamp"],
+                "top_critical_hour_offsets": saliency["top_critical_hour_offsets"],
+                "timestamp_mapping": saliency["timestamp_mapping"],
+                "aggregation": saliency["aggregation"],
+            },
+            "sensor_guard": guard_report,
+        }
+
+
+class TemperatureScaler:
+    """Post-hoc temperature scaling calibrator: p_cal = sigmoid(logit / T)."""
+
+    def __init__(self, temperature: float = 1.0):
+        self.temperature = float(temperature)
+
+    def fit(self, logits: np.ndarray, labels: np.ndarray, lr: float = 0.05, steps: int = 200) -> float:
+        t_param = torch.nn.Parameter(torch.tensor([self.temperature], dtype=torch.float32))
+        logits_t = torch.tensor(logits, dtype=torch.float32).view(-1)
+        labels_t = torch.tensor(labels, dtype=torch.float32).view(-1)
+        criterion = nn.BCEWithLogitsLoss()
+        optimizer = torch.optim.Adam([t_param], lr=lr)
+        for _ in range(steps):
+            optimizer.zero_grad()
+            loss = criterion(logits_t / torch.clamp(t_param, min=0.05, max=10.0), labels_t)
+            loss.backward()
+            optimizer.step()
+        self.temperature = float(torch.clamp(t_param.detach(), min=0.05, max=10.0).item())
+        return self.temperature
+
+    def transform_logits(self, logits: np.ndarray) -> np.ndarray:
+        scaled = logits / max(1e-4, self.temperature)
+        return 1.0 / (1.0 + np.exp(-np.clip(scaled, -30.0, 30.0)))
+
+
+def compute_calibration_metrics(
+    probs: np.ndarray,
+    labels: np.ndarray,
+    n_bins: int = 10
+) -> Dict[str, Any]:
+    """Computes Expected Calibration Error (ECE), Brier score, and reliability diagram bins."""
+    probs = np.asarray(probs, dtype=np.float64).ravel()
+    labels = np.asarray(labels, dtype=np.float64).ravel()
+    brier = float(np.mean((probs - labels) ** 2))
+
+    bin_edges = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    bins_out = []
+    n = len(probs)
+    for b in range(n_bins):
+        lo, hi = bin_edges[b], bin_edges[b + 1]
+        if b == n_bins - 1:
+            mask = (probs >= lo) & (probs <= hi)
+        else:
+            mask = (probs >= lo) & (probs < hi)
+        cnt = int(np.sum(mask))
+        if cnt > 0:
+            avg_conf = float(np.mean(probs[mask]))
+            avg_acc = float(np.mean(labels[mask]))
+            ece += (cnt / max(1, n)) * abs(avg_acc - avg_conf)
+            bins_out.append({
+                "bin": f"[{lo:.1f}, {hi:.1f}]",
+                "count": cnt,
+                "avg_confidence": round(avg_conf, 4),
+                "empirical_accuracy": round(avg_acc, 4),
+            })
+        else:
+            bins_out.append({
+                "bin": f"[{lo:.1f}, {hi:.1f}]",
+                "count": 0,
+                "avg_confidence": None,
+                "empirical_accuracy": None,
+            })
+
+    return {
+        "ece": round(float(ece), 5),
+        "brier_score": round(brier, 5),
+        "n_bins": n_bins,
+        "reliability_bins": bins_out,
+    }

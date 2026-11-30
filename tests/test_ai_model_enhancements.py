@@ -42,11 +42,23 @@ def test_temporal_attention_saliency():
     attn_info = model.get_temporal_attention(readings)
     assert "temporal_weights" in attn_info, "Missing temporal_weights"
     assert len(attn_info["temporal_weights"]) == 72, f"Expected 72 weights, got {len(attn_info['temporal_weights'])}"
+    assert abs(sum(attn_info["temporal_weights"]) - 1.0) < 0.02, "Temporal weights should sum to ~1.0"
     assert "top_critical_hour_offsets" in attn_info, "Missing top_critical_hour_offsets"
     assert len(attn_info["top_critical_hour_offsets"]) == 5, "Expected top 5 critical hours"
     assert "peak_attention_hour_offset" in attn_info, "Missing peak_attention_hour_offset"
+    assert -72 <= attn_info["peak_attention_hour_offset"] <= -1, "Offset must be in [-72, -1]"
+    assert attn_info["aggregation"] == "final_layer_mean_across_heads"
+    ts_map = attn_info["timestamp_mapping"]
+    assert len(ts_map) == 72, "Expected 72 timestamp_mapping entries"
+    assert ts_map[-1]["offset"] == -1 and ts_map[-1]["timestamp"] == readings[-1].timestamp.isoformat()
+    assert ts_map[0]["offset"] == -72 and ts_map[0]["timestamp"] == readings[0].timestamp.isoformat()
+    # Short sequence left-padding check
+    short_attn = model.get_temporal_attention(readings[-10:])
+    assert len(short_attn["timestamp_mapping"]) == 72
+    assert short_attn["timestamp_mapping"][0]["timestamp"] is None
+    assert short_attn["timestamp_mapping"][-1]["timestamp"] == readings[-1].timestamp.isoformat()
     assert 0.0 <= attn_info["risk_score"] <= 1.0, "Risk score must be in [0, 1]"
-    print(f"[OK] Temporal Attention passed! Peak focus at hour offset: {attn_info['peak_attention_hour_offset']}")
+    print(f"[OK] Temporal Attention passed! Peak focus at hour offset: {attn_info['peak_attention_hour_offset']} ({attn_info['peak_timestamp']})")
 
 
 def test_monte_carlo_uncertainty():
@@ -90,8 +102,30 @@ def test_sensor_sanity_guard():
     print(f"[OK] Sensor Sanity Guard passed! Detected {report['anomalies_detected']} hardware faults, imputed {report['imputed_count']} steps.")
 
 
+def test_sensor_guard_wired_into_inference():
+    print("[*] Testing SensorSanityGuard wired into Transformer inference path...")
+    model = SequenceAttentionRiskModel()
+    readings = generate_test_readings(72)
+    clean_prob, _ = model.predict_risk(readings)
+    assert model.last_guard_report["is_healthy"] is True
+
+    # Inject extreme out-of-bounds hardware faults
+    corrupted = [r.model_copy() for r in readings]
+    corrupted[10].air_temperature_c = 999.0
+    corrupted[25].soil_moisture_pct = -50.0
+
+    full_out = model.predict_full(corrupted, n_mc_samples=5, run_mc=False)
+    guard = full_out["sensor_guard"]
+    assert guard["is_healthy"] is False, "Inference guard should flag corrupted readings"
+    assert guard["imputed_count"] >= 2, f"Expected >=2 imputed steps, got {guard['imputed_count']}"
+    assert 10 in guard["imputed_steps"] and 25 in guard["imputed_steps"], f"Missing imputed indices: {guard['imputed_steps']}"
+    assert 0.0 <= full_out["raw_risk"] <= 1.0 and 0.0 <= full_out["calibrated_risk"] <= 1.0
+    print(f"[OK] End-to-end Guard->Transformer passed! Imputed steps={guard['imputed_steps']}, clean_prob={clean_prob}, guarded_raw={full_out['raw_risk']}")
+
+
 if __name__ == "__main__":
     test_temporal_attention_saliency()
     test_monte_carlo_uncertainty()
     test_sensor_sanity_guard()
+    test_sensor_guard_wired_into_inference()
     print("\n[ALL AI MODEL ENHANCEMENT TESTS PASSED]")

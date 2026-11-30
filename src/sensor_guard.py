@@ -46,10 +46,11 @@ class SensorSanityGuard:
         and returns (sanitized_readings, anomaly_report).
         """
         if not readings:
-            return [], {"is_healthy": True, "anomalies": [], "imputed_count": 0}
+            return [], {"is_healthy": True, "anomalies_detected": 0, "imputed_count": 0, "imputed_steps": [], "anomaly_log": []}
 
         anomalies = []
         imputed_count = 0
+        imputed_steps: List[int] = []
         sanitized: List[SensorReading] = []
 
         # Check for frozen/stuck readings across window
@@ -88,6 +89,7 @@ class SensorSanityGuard:
 
             if is_modified:
                 imputed_count += 1
+                imputed_steps.append(i)
                 sanitized_reading = SensorReading(**curr_dict)
             else:
                 sanitized_reading = r
@@ -101,6 +103,7 @@ class SensorSanityGuard:
             "total_readings_audited": len(readings),
             "anomalies_detected": len(anomalies),
             "imputed_count": imputed_count,
+            "imputed_steps": imputed_steps,
             "anomaly_log": anomalies[:10]  # Cap to top 10 for clean reporting
         }
 
