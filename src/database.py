@@ -96,6 +96,17 @@ class FarmDatabase:
             );
             """)
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_alert_zone_ts ON zone_alerts(zone_id, timestamp);")
+
+            # 5. Farm Calibration State
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS farm_calibration (
+                farm_id TEXT PRIMARY KEY,
+                scale REAL NOT NULL,
+                bias REAL NOT NULL,
+                inspections_count INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            """)
             conn.commit()
 
     def insert_sensor_readings(self, readings: List[SensorReading]):
@@ -250,3 +261,28 @@ class FarmDatabase:
                     was_alerted_prior=bool(r["was_alerted_prior"])
                 ) for r in rows
             ]
+
+    def save_farm_calibration(self, farm_id: str, scale: float, bias: float, inspections_count: int):
+        with self._get_connection() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO farm_calibration (farm_id, scale, bias, inspections_count, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (farm_id, float(scale), float(bias), int(inspections_count), datetime.now().isoformat()),
+            )
+            conn.commit()
+
+    def load_farm_calibration(self, farm_id: str) -> Optional[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT scale, bias, inspections_count FROM farm_calibration WHERE farm_id = ?",
+                (farm_id,),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "scale": float(row["scale"]),
+                "bias": float(row["bias"]),
+                "inspections_count": int(row["inspections_count"]),
+            }

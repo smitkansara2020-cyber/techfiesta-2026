@@ -11,9 +11,16 @@ Implements:
   5. Multi-Hop Corrective RAG (CRAG): Validates relevance confidence and cross-checks live sensor database facts.
 """
 
+import json
+import logging
 import math
+import os
 import re
 from typing import List, Dict, Any, Optional, Tuple
+import httpx
+from dotenv import load_dotenv
+
+logger = logging.getLogger(__name__)
 
 
 # Hierarchical Knowledge Base: Parent Documents containing fine-grained Child Chunks with Agronomic Metadata
@@ -132,8 +139,17 @@ HIERARCHICAL_KNOWLEDGE_BASE = [
 class AdvancedAgronomyRAG:
     """Production-grade advanced RAG pipeline implementing Tiers 1 and 2."""
 
-    def __init__(self, kb: List[Dict[str, Any]] = None):
+    def __init__(self, kb: List[Dict[str, Any]] = None, cache_path: str = "data/rag_embedding_cache.json"):
+        load_dotenv()
         self.kb = kb or HIERARCHICAL_KNOWLEDGE_BASE
+        self.cache_path = cache_path
+        self._embedding_cache: Dict[str, List[float]] = {}
+        if self.cache_path and os.path.exists(self.cache_path):
+            try:
+                with open(self.cache_path, "r", encoding="utf-8") as f:
+                    self._embedding_cache = json.load(f)
+            except Exception as exc:
+                logger.warning("Failed to load RAG embedding cache (%s).", type(exc).__name__)
         # Flat lookup for child -> parent
         self.child_to_parent: Dict[str, Dict[str, Any]] = {}
         self.parents: Dict[str, Dict[str, Any]] = {}
@@ -200,8 +216,61 @@ class AdvancedAgronomyRAG:
                 score += (q_cnt * 2.2) / (q_cnt + 1.2 * (0.25 + 0.75 * (doc_len / 15.0)))
         return score
 
+    def _embed_text(self, text: str) -> Optional[List[float]]:
+        """Embeds text via Gemini or OpenAI API with in-memory cache; returns None if offline/unconfigured."""
+        gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+        openai_key = os.getenv("OPENAI_API_KEY", "").strip()
+        if not gemini_key and not openai_key:
+            return None
+
+        provider = "gemini" if gemini_key else "openai"
+        cache_key = f"{provider}:{text}"
+        if cache_key in self._embedding_cache:
+            return self._embedding_cache[cache_key]
+
+        try:
+            if provider == "gemini":
+                model = os.getenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
+                resp = httpx.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:embedContent",
+                    params={"key": gemini_key},
+                    json={"model": f"models/{model}", "content": {"parts": [{"text": text}]}},
+                    timeout=10.0,
+                )
+                resp.raise_for_status()
+                vec = resp.json()["embedding"]["values"]
+            else:
+                model = os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small")
+                resp = httpx.post(
+                    "https://api.openai.com/v1/embeddings",
+                    headers={"Authorization": f"Bearer {openai_key}"},
+                    json={"model": model, "input": text},
+                    timeout=10.0,
+                )
+                resp.raise_for_status()
+                vec = resp.json()["data"][0]["embedding"]
+            self._embedding_cache[cache_key] = vec
+            if self.cache_path:
+                try:
+                    os.makedirs(os.path.dirname(self.cache_path), exist_ok=True)
+                    with open(self.cache_path, "w", encoding="utf-8") as f:
+                        json.dump(self._embedding_cache, f)
+                except Exception as exc:
+                    logger.warning("Failed to save RAG embedding cache (%s).", type(exc).__name__)
+            return vec
+        except Exception as exc:
+            logger.warning("Embedding API call failed (%s); falling back to local scorer.", type(exc).__name__)
+            return None
+
+    @staticmethod
+    def _cosine_sim(a: List[float], b: List[float]) -> float:
+        dot = sum(x * y for x, y in zip(a, b))
+        na = math.sqrt(sum(x * x for x in a))
+        nb = math.sqrt(sum(y * y for y in b))
+        return dot / (na * nb) if na > 0.0 and nb > 0.0 else 0.0
+
     # -------------------------------------------------------------
-    # Tier 1: Semantic Dense Projection Simulator
+    # Tier 1: Semantic Dense Projection Simulator (Offline Fallback)
     # -------------------------------------------------------------
     def _dense_semantic_score(self, query_tokens: List[str], chunk: Dict[str, Any]) -> float:
         """Computes continuous character-n-gram / semantic overlap similarity."""
@@ -264,11 +333,18 @@ class AdvancedAgronomyRAG:
         bm25_scored.sort(key=lambda x: x[0], reverse=True)
         bm25_ranks = {item[1]["child_id"]: rank for rank, item in enumerate(bm25_scored)}
 
-        # 3. Dense Semantic Ranking
+        # 3. Dense Semantic Ranking (Gemini/OpenAI embeddings if configured, else local simulator)
         dense_scored = []
-        for c in candidate_chunks:
-            s = self._dense_semantic_score(query_tokens, c)
-            dense_scored.append((s, c))
+        q_vec = self._embed_text(effective_query)
+        if q_vec is not None:
+            for c in candidate_chunks:
+                c_vec = self._embed_text(f"{c['title']}: {c['text']}")
+                s = self._cosine_sim(q_vec, c_vec) if c_vec is not None else self._dense_semantic_score(query_tokens, c)
+                dense_scored.append((s, c))
+        else:
+            for c in candidate_chunks:
+                s = self._dense_semantic_score(query_tokens, c)
+                dense_scored.append((s, c))
         dense_scored.sort(key=lambda x: x[0], reverse=True)
         dense_ranks = {item[1]["child_id"]: rank for rank, item in enumerate(dense_scored)}
 

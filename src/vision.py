@@ -1,7 +1,7 @@
 """Computer vision pipeline for leaf symptom classification, whitefly pest detection, and quality gates."""
 
 import os
-from typing import Dict, Any, List, Tuple
+from typing import Dict, Any, List, Optional, Tuple
 from PIL import Image, ImageStat
 import numpy as np
 import torch
@@ -63,8 +63,9 @@ class LeafSymptomClassifier(nn.Module):
 
     def __init__(self, pretrained: bool = False):
         super().__init__()
-        # Use lightweight mobilenet_v3_small
-        backbone = models.mobilenet_v3_small(weights=None)
+        # Use lightweight mobilenet_v3_small (ImageNet transfer learning when pretrained=True)
+        weights = models.MobileNet_V3_Small_Weights.DEFAULT if pretrained else None
+        backbone = models.mobilenet_v3_small(weights=weights)
         self.features = backbone.features
         self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
         # Penultimate embedding is 576-dimensional
@@ -136,11 +137,11 @@ class WhiteflyPestDetector:
 class VisionPipeline:
     """Full computer vision service orchestrating quality checks, symptom classification, pest detection, and Grad-CAM explainability."""
 
-    def __init__(self, model_weights_path: str = None):
+    def __init__(self, model_weights_path: Optional[str] = "models/leaf_symptom_classifier.pt"):
         self.device = torch.device("cpu")
         self.model = LeafSymptomClassifier()
         if model_weights_path and os.path.exists(model_weights_path):
-            self.model.load_state_dict(torch.load(model_weights_path, map_location=self.device))
+            self.model.load_state_dict(torch.load(model_weights_path, map_location=self.device, weights_only=True))
         self.model.eval()
 
         # Initialize Grad-CAM explainer on the target penultimate conv layer

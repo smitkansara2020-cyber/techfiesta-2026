@@ -235,7 +235,7 @@ class SequenceAttentionRiskModel(nn.Module):
         # Automatically load optimal fine-tuned weights if present
         if weights_path and os.path.exists(weights_path):
             try:
-                state_dict = torch.load(weights_path, map_location="cpu")
+                state_dict = torch.load(weights_path, map_location="cpu", weights_only=True)
                 self.load_state_dict(state_dict)
             except Exception:
                 pass

@@ -15,7 +15,8 @@
 | **Phase 4** | Multimodal Fusion & Farm-Specific Personalization / Calibration | ✅ Completed |
 | **Phase 5** | Grounded Grower Assistant (RAG + Scouting Guide Search + Tool Calls) | ✅ Completed |
 | **Phase 6** | End-to-End Orchestrator, Evaluation Suite & Dashboard | ✅ Completed |
-| **Phase 7** | Local LLM Integration (Ollama / Qwen 2.5 / Llama 3.2) | ⏳ Deferred (Ubuntu) |
+| **Phase 7** | Cloud LLM & Embeddings (Gemini Embedding + Flash API) | ✅ Completed |
+| **Phase 8** | Bug Fixes, Real-Data/RAG Upgrades & Pilot Readiness | ⏳ Pending |
 
 ---
 
@@ -102,12 +103,40 @@
 
 ---
 
-### [ ] Phase 7 (Deferred / Next Up on Ubuntu): Local LLM Integration
-- [ ] **7.1 Local Runtime Setup on Ubuntu:**
-  - Install Ollama (`curl -fsSL https://ollama.com/install.sh | sh`).
-  - Pull recommended model: `qwen2.5:7b` (high precision multilingual) or `llama3.2:3b` (ultra-low latency).
-- [ ] **7.2 Backend Connector:**
-  - Connect `src/grower_assistant.py` to local Ollama OpenAI-compatible endpoint (`http://localhost:11434/v1`).
-  - Pass retrieved Small-to-Big agronomic parent documents into system context prompt for grounded natural language synthesis.
-- [ ] **7.3 Dashboard Conversational UI:**
-  - Add interactive streaming chatbox in the FastAPI dashboard for arbitrary grower Q&A.
+### [x] Phase 7: Cloud LLM & Embedding API Integration (Gemini + OpenAI Fallback)
+- [x] **7.1 API Key & Environment Configuration:**
+  - Configured `.env` (gitignored) and `.env.example` with `GEMINI_API_KEY` (`gemini-embedding-001` + `gemini-3-flash-preview`) and `OPENAI_API_KEY` fallback.
+- [x] **7.2 RAG Embeddings & Grounded Generation Connector:**
+  - Wired `gemini-embedding-001` (3072-dim dense retrieval with disk cache in `data/rag_embedding_cache.json` + local fallback) in `src/advanced_rag.py`.
+  - Connected `src/grower_assistant.py` to `gemini-3-flash-preview` with injection-resistant XML delimiters, CRAG grounding, and deterministic offline fallback.
+- [x] **7.3 Dashboard Conversational Q&A & Model Telemetry:**
+  - Added interactive **Ask AI** Q&A (`POST /api/zone/{zone_id}/ask`) and live `predict_full()` telemetry (calibrated risk, CI95, attention peak, SensorSanityGuard) in `src/dashboard.py`.
+
+---
+
+### [ ] Phase 8: Remaining Bugs, AI/RAG Upgrades & Pilot Readiness
+
+#### 8.1 Bugs & Half-Wired / Mocked Logic
+- [ ] **Fix Temporal Replay for Camera Captures:** Add a `<= timestamp` filter to `FarmDatabase.get_latest_camera_capture` (`src/database.py`) so `src/orchestrator.py` and `src/multi_farm_benchmark.py` run vision inference on historical days instead of always fetching the final day's image.
+- [ ] **Replace Hardcoded Ablation & Unfitted Classical Baseline:** Compute actual `vision_only` and `sensor_only` ablations in `src/orchestrator.py`, pass `db=self.db` to `AlertDecisionEngine`, and fit `ClassicalMLBaseline` (`src/risk_model.py`) instead of using its unfitted heuristic.
+- [ ] **Replace Mocked Scout Calibration:** Store and pass real historical model predictions (instead of `mock_preds` `0.8`/`0.2`) in `src/dashboard.py` and `src/multi_farm_benchmark.py`, and fix `FarmCalibrator.update_from_scout_records` (`src/multimodal_fusion.py`) to fit `scale` and `bias` cleanly without cumulative drift.
+- [ ] **Dashboard Alignment & Missing Controls (`src/dashboard.py`):**
+  - Align `/api/zones` ranking with `/api/zone/{zone_id}` (`AlertDecisionEngine` + `MultimodalFusionNetwork` + `WhiteflyPestDetector`) and unify `TemperatureScaler` vs. `FarmCalibrator` calibration.
+  - Guard `get_zone_details` when a zone has no sensor history (`recent_sensor_reading=None`).
+  - Remove hardcoded `farm_pilot` / `zone_1`–`zone_4` limits, fix the `72h` header vs. 24h chart slice mismatch, pass `X-API-Key` from UI forms when `DASHBOARD_API_TOKEN` is set, add an on-demand camera retake endpoint/button, and avoid re-running Grad-CAM disk writes on every `GET`.
+
+#### 8.2 AI, Vision, Guardrail & RAG Refinements
+- [ ] **Real Field Data Integration:** Replace/supplement synthetic `FarmSimulator` training and benchmarks (`train_attention_model.py`, `scripts/train_vision_and_fusion.py`) with real field canopy photos, IoT sensor streams, and scout logs.
+- [ ] **Vision & Quality Gate Upgrades (`src/vision.py`, `src/simulator.py`):** Replace RGB threshold `WhiteflyPestDetector` with a trained pest detector, and implement canopy distance (`distance_cm` / `too_far`) checks in `ImageQualityChecker` and `_generate_synthetic_image`.
+- [ ] **Expand `SensorSanityGuard` (`src/sensor_guard.py`):** Check frozen/stuck probes across all channels (not just final-window `air_temperature_c`), impute stuck values, and track `device_status` (`OFFLINE`/`DEGRADED`) and missing/stale timestamp gaps.
+- [ ] **RAG & Assistant Upgrades (`src/advanced_rag.py`, `src/grower_assistant.py`, `scripts/prepare_llm_finetune.py`):**
+  - Wire `_call_llm` into `explain_alert`, and add real LLM tool/function-calling (history lookup, camera retake).
+  - Add external guide/PDF ingestion beyond the 4 hardcoded KB docs, implement `action_type` metadata filtering, and upgrade rule-based HyDE and token-overlap re-ranking to model-based HyDE / cross-encoder scoring.
+  - Expand the 4-row SFT dataset and add an evaluation suite covering out-of-scope / unanswerable questions.
+- [ ] **Wire Edge Runtime:** Load exported TorchScript / INT8 / ONNX artifacts (`models/edge_export/`) in `SequenceAttentionRiskModel` and `VisionPipeline` instead of running eager FP32 PyTorch.
+
+#### 8.3 Packaging, Repo Hygiene & Pilot Readiness
+- [ ] **Add Core Dependency Manifest:** Create `requirements.txt` or `pyproject.toml` covering core runtime and test dependencies (including `pytest`).
+- [ ] **Git & `.gitignore` Hygiene:** Ignore `models/edge_export/*.onnx.data` in `.gitignore` and review/commit the 10 modified tracked files and untracked scripts/models/tests.
+- [ ] **Sync Documentation:** Update `README_SYSTEM.md` to list all 8 test scripts, `.env` configuration, `scripts/`, and `benchmarks/`. (Decide whether to keep/implement an offline local LLM fallback such as Ollama.)
+- [ ] **Production & Field Pilot Ops:** Add live IoT/camera ingestion pipelines, multi-tenant user/farm authorization scoping, model-version logging per alert, and real-farm pilot validation (lead time, scouting time savings, and willingness to pay).

@@ -1,6 +1,7 @@
 """Multimodal fusion engine and farm-specific personalization & calibration."""
 
 import math
+import os
 from typing import Dict, Any, List, Optional
 import numpy as np
 import torch
@@ -100,12 +101,19 @@ class FarmCalibrator:
     to adjust baseline shared probabilities to the specific farm.
     """
 
-    def __init__(self, farm_id: str):
+    def __init__(self, farm_id: str, db=None):
         self.farm_id = farm_id
+        self.db = db
         # Logistic calibration parameters: logit' = scale * logit + bias
         self.scale: float = 1.0
         self.bias: float = 0.0
         self.inspections_count: int = 0
+        if self.db is not None and hasattr(self.db, "load_farm_calibration"):
+            saved = self.db.load_farm_calibration(farm_id)
+            if saved:
+                self.scale = saved["scale"]
+                self.bias = saved["bias"]
+                self.inspections_count = saved["inspections_count"]
 
     def update_from_scout_records(self, inspections: List[ScoutInspection], predicted_scores: List[float]):
         """Calibrates when at least 5 inspections with mixed clean/confirmed are available."""
@@ -117,15 +125,12 @@ class FarmCalibrator:
             # No mixed outcomes yet, retain shared model
             return
 
-        # Simple gradient step calibration
-        eps = 1e-6
-        logits = [math.log(max(eps, min(1.0 - eps, p)) / (1.0 - max(eps, min(1.0 - eps, p)))) for p in predicted_scores]
-
-        # Fit scale & bias via simple closed form / heuristic
-        # If model tends to underpredict on this farm (soil holds moisture longer), bias increases
+        # Fit bias via mean residual step and persist to SQLite if db is attached
         err = np.mean(targets) - np.mean(predicted_scores)
         self.bias += float(err * 0.5)
         self.inspections_count = len(inspections)
+        if self.db is not None and hasattr(self.db, "save_farm_calibration"):
+            self.db.save_farm_calibration(self.farm_id, self.scale, self.bias, self.inspections_count)
 
     def calibrate(self, raw_prob: float) -> float:
         eps = 1e-6
@@ -139,11 +144,18 @@ class FarmCalibrator:
 class AlertDecisionEngine:
     """Combines vision, risk forecasting, and farm calibration to produce actionable, ranked zone alerts."""
 
-    def __init__(self, farm_id: str):
+    def __init__(self, farm_id: str, db=None, fusion_weights_path: str = "models/multimodal_fusion.pt"):
         self.farm_id = farm_id
-        self.calibrator = FarmCalibrator(farm_id=farm_id)
+        self.calibrator = FarmCalibrator(farm_id=farm_id, db=db)
         self.baseline_learner = DiurnalBaselineLearner()
         self.multimodal_net = MultimodalFusionNetwork()
+        if fusion_weights_path and os.path.exists(fusion_weights_path):
+            try:
+                self.multimodal_net.load_state_dict(
+                    torch.load(fusion_weights_path, map_location="cpu", weights_only=True)
+                )
+            except Exception:
+                pass
         self.multimodal_net.eval()
 
     def evaluate_zone(

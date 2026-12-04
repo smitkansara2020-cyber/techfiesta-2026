@@ -8,7 +8,10 @@ Provides:
   which triggers live model re-calibration!
 """
 
-from fastapi import FastAPI, Request, Form
+from collections import defaultdict, deque
+import hmac
+import time
+from fastapi import FastAPI, Request, Form, HTTPException, Header
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from datetime import datetime, timedelta
@@ -28,6 +31,48 @@ from src.schemas import ScoutInspection, FindingType
 
 app = FastAPI(title="Crop Disease & Pest Early Warning System")
 
+VALID_ZONES = {"zone_1", "zone_2", "zone_3", "zone_4"}
+_ASK_RATE_BUCKETS: dict[str, deque] = defaultdict(deque)
+ASK_RATE_LIMIT = 20
+ASK_RATE_WINDOW_SEC = 60.0
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:;"
+    )
+    return response
+
+
+def _validate_zone(zone_id: str) -> str:
+    if zone_id not in VALID_ZONES:
+        raise HTTPException(status_code=400, detail=f"Invalid zone_id. Expected one of {sorted(VALID_ZONES)}.")
+    return zone_id
+
+
+def _verify_api_key(x_api_key: Optional[str]):
+    expected = os.getenv("DASHBOARD_API_TOKEN", "").strip()
+    if expected and (not x_api_key or not hmac.compare_digest(x_api_key, expected)):
+        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key.")
+
+
+def _check_ask_rate_limit(client_ip: str):
+    now = time.monotonic()
+    q = _ASK_RATE_BUCKETS[client_ip]
+    while q and (now - q[0]) > ASK_RATE_WINDOW_SEC:
+        q.popleft()
+    if len(q) >= ASK_RATE_LIMIT:
+        raise HTTPException(status_code=429, detail="Rate limit exceeded for AI queries. Try again shortly.")
+    q.append(now)
+
 DB_PATH = "farm_pipeline.db"
 IMAGE_DIR = "data/orchestrator_images"
 
@@ -38,7 +83,7 @@ app.mount("/images", StaticFiles(directory=IMAGE_DIR), name="images")
 db = FarmDatabase(db_path=DB_PATH)
 vision = VisionPipeline()
 attention_model = SequenceAttentionRiskModel()
-engine = AlertDecisionEngine(farm_id="farm_pilot")
+engine = AlertDecisionEngine(farm_id="farm_pilot", db=db)
 assistant = GrowerAssistant(db=db)
 
 
@@ -153,8 +198,14 @@ def dashboard_view():
           <div class="grid-2">
             <div class="panel ai-assistant">
               <h3 style="color: #4ade80;"><span>🤖 Agronomy Assistant Reasoning</span></h3>
+              <div id="model-telemetry" class="citation-box" style="margin-bottom: 10px; color: #cbd5e1;">Model telemetry loading...</div>
               <div class="ai-text" id="ai-explanation">Selecting zone...</div>
               <div id="citations"></div>
+              <form onsubmit="askAssistant(event)" style="margin-top: 14px; display: flex; gap: 8px;">
+                <input type="text" id="assistant-query" placeholder="Ask about this zone (e.g., when to spray or scout whiteflies?)..." style="flex:1; margin:0;">
+                <button type="submit" class="btn" style="width:auto; padding: 8px 16px;">Ask AI</button>
+              </form>
+              <div id="assistant-qa-answer" class="ai-text" style="margin-top: 10px; display:none; border-top: 1px solid #14532d; padding-top: 10px;"></div>
             </div>
 
             <div class="panel">
@@ -189,6 +240,15 @@ def dashboard_view():
         let currentZone = "zone_1";
         let sensorChart = null;
 
+        function escapeHtml(str) {
+          return String(str ?? "")
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#39;");
+        }
+
         async function loadZones() {
           const res = await fetch("/api/zones");
           const zones = await res.json();
@@ -204,8 +264,8 @@ def dashboard_view():
             card.onclick = () => selectZone(z.zone_id);
             card.innerHTML = `
               <div class="zone-header">
-                <strong>${z.zone_id.toUpperCase()}</strong>
-                <span class="priority-pill ${pClass}">Priority #${z.priority}</span>
+                <strong>${escapeHtml(z.zone_id.toUpperCase())}</strong>
+                <span class="priority-pill ${pClass}">Priority #${escapeHtml(z.priority)}</span>
               </div>
               <div style="font-size:0.85rem; color:#cbd5e1;">Risk: ${Math.round(z.risk_score * 100)}% | Lead Time: ${z.lead_time_days ? z.lead_time_days + 'd' : 'None'}</div>
               <div class="risk-bar">
@@ -237,6 +297,24 @@ def dashboard_view():
           }
           document.getElementById("pest-badge").innerText = `${data.alert ? data.alert.pest_count : 0} whiteflies counted`;
 
+          // Update Model Telemetry (Calibrated Risk, CI, Attention Peak, SensorGuard)
+          const mtBox = document.getElementById("model-telemetry");
+          if (data.model_telemetry) {
+            const mt = data.model_telemetry;
+            const sg = mt.sensor_guard || {};
+            const attn = mt.attention_saliency || {};
+            const guardTxt = sg.is_healthy
+              ? "SensorGuard: Healthy"
+              : `SensorGuard: ${sg.anomalies_detected || 0} faults (${sg.imputed_count || 0} imputed)`;
+            mtBox.textContent =
+              `Calibrated Risk: ${Math.round((mt.calibrated_risk || 0) * 100)}% (Raw ${Math.round((mt.raw_risk || 0) * 100)}%)` +
+              ` | CI95: [${mt.ci_lower}, ${mt.ci_upper}] (${mt.confidence_rating})` +
+              ` | Peak Attention: ${attn.peak_offset}h` +
+              ` | ${guardTxt}`;
+          } else {
+            mtBox.textContent = "Model telemetry unavailable.";
+          }
+
           // Update AI Explanation
           if (data.explanation) {
             document.getElementById("ai-explanation").innerText = data.explanation.explanation;
@@ -245,8 +323,8 @@ def dashboard_view():
             (data.explanation.citations || []).forEach(c => {
               citBox.innerHTML += `
                 <div class="citation-box">
-                  <div class="citation-title">📖 [${c.source}] ${c.title}</div>
-                  <div style="color:#94a3b8;">${c.excerpt}</div>
+                  <div class="citation-title">📖 [${escapeHtml(c.source)}] ${escapeHtml(c.title)}</div>
+                  <div style="color:#94a3b8;">${escapeHtml(c.excerpt)}</div>
                 </div>
               `;
             });
@@ -311,6 +389,27 @@ def dashboard_view():
           }
         }
 
+        async function askAssistant(e) {
+          e.preventDefault();
+          const input = document.getElementById("assistant-query");
+          const out = document.getElementById("assistant-qa-answer");
+          const q = input.value.trim();
+          if (!q) return;
+          out.style.display = "block";
+          out.textContent = "Thinking with RAG + Cloud API...";
+          const res = await fetch(`/api/zone/${currentZone}/ask`, {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({ query: q })
+          });
+          const data = await res.json();
+          out.textContent = "";
+          const badge = document.createElement("strong");
+          badge.textContent = `[${data.model || "error"}] `;
+          out.appendChild(badge);
+          out.appendChild(document.createTextNode(data.answer || data.detail || "Request failed."));
+        }
+
         // Init
         loadZones();
         selectZone("zone_1");
@@ -359,6 +458,7 @@ def list_zones():
 @app.get("/api/zone/{zone_id}")
 def get_zone_details(zone_id: str):
     """Provides full telemetry history, latest camera image, and Grounded Assistant explanation."""
+    _validate_zone(zone_id)
     history = db.get_sensor_history(zone_id=zone_id)
     recent = history[-72:] if history else []
     cam = db.get_latest_camera_capture(zone_id)
@@ -369,6 +469,7 @@ def get_zone_details(zone_id: str):
 
     dsv = TomCastRuleBaseline.calculate_hourly_dsv(recent)
     att_prob, att_emb = attention_model.predict_risk(recent)
+    model_telemetry = attention_model.predict_full(recent) if recent else None
 
     alert = engine.evaluate_zone(
         zone_id=zone_id,
@@ -387,10 +488,30 @@ def get_zone_details(zone_id: str):
         "alert": alert.model_dump(),
         "camera": cam.model_dump() if cam else None,
         "vision": vis_res.model_dump() if vis_res else None,
+        "model_telemetry": model_telemetry,
         "explanation": explanation,
         "history": [r.model_dump() for r in recent]
     }
     return JSONResponse(content=jsonable_encoder(payload))
+
+
+@app.post("/api/zone/{zone_id}/ask")
+def ask_zone_assistant(
+    request: Request,
+    zone_id: str,
+    query: str = Form(...),
+    x_api_key: Optional[str] = Header(default=None),
+):
+    """Answers a grower question grounded in RAG guides and live zone telemetry via Gemini/OpenAI."""
+    _validate_zone(zone_id)
+    _verify_api_key(x_api_key)
+    client_ip = request.client.host if request.client else "unknown"
+    _check_ask_rate_limit(client_ip)
+    clean_query = query.strip()
+    if not clean_query or len(clean_query) > 500:
+        raise HTTPException(status_code=400, detail="Query must be between 1 and 500 characters.")
+    result = assistant.answer_query(zone_id=zone_id, user_query=clean_query)
+    return JSONResponse(content=jsonable_encoder(result))
 
 
 @app.post("/api/scout/inspect")
@@ -398,9 +519,15 @@ def record_inspection(
     zone_id: str = Form(...),
     finding: str = Form(...),
     severity: float = Form(0.0),
-    notes: Optional[str] = Form(None)
+    notes: Optional[str] = Form(None),
+    x_api_key: Optional[str] = Header(default=None),
 ):
     """Logs a verified scout inspection and triggers farm calibrator adaptation."""
+    _validate_zone(zone_id)
+    _verify_api_key(x_api_key)
+    if not (0.0 <= severity <= 100.0):
+        raise HTTPException(status_code=400, detail="Severity must be between 0 and 100.")
+    clean_notes = notes.strip()[:500] if notes else None
     inspection = ScoutInspection(
         inspection_id=f"scout_live_{int(datetime.now().timestamp())}",
         farm_id="farm_pilot",
@@ -410,7 +537,7 @@ def record_inspection(
         finding=FindingType(finding),
         target_found=(finding == "confirmed"),
         disease_severity_pct=severity,
-        notes=notes,
+        notes=clean_notes,
         was_alerted_prior=True
     )
     db.insert_scout_inspection(inspection)
@@ -424,4 +551,4 @@ def record_inspection(
 
 
 if __name__ == "__main__":
-    uvicorn.run("src.dashboard:app", host="0.0.0.0", port=8000, reload=False)
+    uvicorn.run("src.dashboard:app", host=os.getenv("DASHBOARD_HOST", "127.0.0.1"), port=8000, reload=False)

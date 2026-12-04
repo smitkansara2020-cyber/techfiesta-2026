@@ -42,6 +42,7 @@ pilot_audit_summary.json
 models/edge_export/*.pt
 *.bin
 *.onnx
+*.onnx.data
 
 # IDE and OS files
 .vscode/
